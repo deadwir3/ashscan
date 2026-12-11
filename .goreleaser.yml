@@ -1,0 +1,32 @@
+version: 2
+
+builds:
+  - id: ashscan
+    binary: ashscan
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+    flags:
+      - -trimpath
+
+archives:
+  - id: ashscan
+    format: tar.gz
+    name_template: "ashscan_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  disable: true
+
+release:
+  draft: false
+  prerelease: auto

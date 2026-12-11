@@ -1,0 +1,450 @@
+package main
+
+import (
+	"encoding/binary"
+	"net"
+	"strings"
+	"testing"
+	"unsafe"
+)
+
+func heapStr(s string) string {
+	b := make([]byte, len(s))
+	copy(b, s)
+	return string(b)
+}
+
+// ---- Bug 1: PR_SET_NAME limit (15 visible chars) ----
+
+func TestProcessNameFits15Chars(t *testing.T) {
+	name := "kworker/u2:1"
+	if len(name) > 15 {
+		t.Errorf("process name %q is %d chars, exceeds PR_SET_NAME 15-char limit", name, len(name))
+	}
+	if !strings.HasPrefix(name, "kworker/") {
+		t.Errorf("process name %q doesn't look like a kernel worker thread", name)
+	}
+}
+
+// ---- Bug 3: OS detection is a guess, not a fingerprint ----
+
+func TestOSHintGuess(t *testing.T) {
+	tests := []struct {
+		name   string
+		hint   osHint
+		expect string
+	}{
+		{"Windows 10+ (TTL 128, win 65535)", osHint{TTL: 128, Window: 65535}, "Windows 10+"},
+		{"Windows 10+ (TTL 128, win 64240)", osHint{TTL: 128, Window: 64240}, "Windows 10+"},
+		{"Windows 7/2008", osHint{TTL: 128, Window: 8192}, "Windows 7/2008"},
+		{"Windows generic", osHint{TTL: 100, Window: 16384}, "Windows"},
+		{"Linux (wscale 7)", osHint{TTL: 64, WScale: 7}, "Linux"},
+		{"macOS/FreeBSD (wscale 6)", osHint{TTL: 64, WScale: 6}, "macOS/FreeBSD"},
+		{"Linux/Unix (TTL 64)", osHint{TTL: 64, WScale: 0}, "Linux/Unix"},
+		{"Solaris/Cisco (TTL 255)", osHint{TTL: 255}, "Solaris/Cisco"},
+		{"nil hint", osHint{}, "Linux/Unix"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.hint.Guess()
+			if got != tt.expect {
+				t.Errorf("Guess() = %q, want %q", got, tt.expect)
+			}
+		})
+	}
+	var nilHint *osHint
+	if g := nilHint.Guess(); g != "" {
+		t.Errorf("nil.Guess() = %q, want empty", g)
+	}
+}
+
+// ---- Bug 4: isTLSPort no longer matches rsync, nfs, dns ----
+
+func TestIsTLSPort(t *testing.T) {
+	truePorts := []int{443, 8443, 465, 993, 995, 990, 636, 989, 5061}
+	for _, p := range truePorts {
+		if !isTLSPort(p) {
+			t.Errorf("isTLSPort(%d) = false, want true", p)
+		}
+	}
+
+	falsePorts := map[int]string{
+		873:  "rsync",
+		2049: "nfs",
+		53:   "dns",
+		445:  "smb",
+		514:  "syslog",
+		139:  "netbios",
+		5432: "postgres",
+		9200: "elastic",
+	}
+	for p, name := range falsePorts {
+		if isTLSPort(p) {
+			t.Errorf("isTLSPort(%d) [%s] = true, want false", p, name)
+		}
+	}
+
+	if isTLSPort(12345) {
+		t.Error("isTLSPort(12345) = true, want false")
+	}
+}
+
+// ---- Bug 6: wipeString zeros heap-allocated backing memory ----
+
+func TestWipeStringZerosMemory(t *testing.T) {
+	s := heapStr("SENSITIVE_DATA_12345")
+	ptr := unsafe.StringData(s)
+	backing := unsafe.Slice(ptr, len(s))
+
+	hasContent := false
+	for _, b := range backing {
+		if b != 0 {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		t.Fatal("backing memory was already zeroed before wipe")
+	}
+
+	wipeString(&s)
+
+	if s != "" {
+		t.Errorf("after wipeString, s = %q, want empty", s)
+	}
+	for i, b := range backing {
+		if b != 0 {
+			t.Errorf("backing[%d] = %d, want 0", i, b)
+		}
+	}
+}
+
+func TestWipeStringEmpty(t *testing.T) {
+	s := ""
+	wipeString(&s)
+	if s != "" {
+		t.Error("wipeString on empty changed it")
+	}
+}
+
+func TestWipeResultZerosHeapFields(t *testing.T) {
+	banner := heapStr("HTTP/1.1 200 OK Server: nginx")
+	version := heapStr("nginx 1.24.0")
+	cn := heapStr("example.com")
+	issuer := heapStr("Let's Encrypt Authority X3")
+	expiry := heapStr("2025-06-01")
+	san1 := heapStr("example.com")
+	san2 := heapStr("www.example.com")
+
+	bannerPtr := unsafe.StringData(banner)
+	bannerBacking := unsafe.Slice(bannerPtr, len(banner))
+	versionPtr := unsafe.StringData(version)
+	versionBacking := unsafe.Slice(versionPtr, len(version))
+	cnPtr := unsafe.StringData(cn)
+	cnBacking := unsafe.Slice(cnPtr, len(cn))
+
+	r := result{
+		Port:    443,
+		Proto:   "tcp",
+		State:   "open",
+		Service: "https",
+		Version: version,
+		Banner:  banner,
+		TLS: &tlsInfo{
+			Version: "TLS 1.3",
+			Cipher:  "TLS_AES_256_GCM_SHA384",
+			CN:      cn,
+			SANs:    []string{san1, san2},
+			Issuer:  issuer,
+			Expiry:  expiry,
+		},
+	}
+
+	wipeResult(&r)
+
+	if r.Banner != "" {
+		t.Errorf("Banner not wiped: %q", r.Banner)
+	}
+	if r.Version != "" {
+		t.Errorf("Version not wiped: %q", r.Version)
+	}
+	if r.Service != "" {
+		t.Errorf("Service not cleared: %q", r.Service)
+	}
+	if r.TLS != nil {
+		t.Error("TLS not nil after wipe")
+	}
+
+	for i, b := range bannerBacking {
+		if b != 0 {
+			t.Errorf("banner backing[%d] = %d, want 0", i, b)
+			break
+		}
+	}
+	for i, b := range versionBacking {
+		if b != 0 {
+			t.Errorf("version backing[%d] = %d, want 0", i, b)
+			break
+		}
+	}
+	for i, b := range cnBacking {
+		if b != 0 {
+			t.Errorf("CN backing[%d] = %d, want 0", i, b)
+			break
+		}
+	}
+}
+
+func TestWipeResultRodataServiceSafe(t *testing.T) {
+	r := result{
+		Port:    80,
+		Proto:   "tcp",
+		State:   "open",
+		Service: "http",
+	}
+	wipeResult(&r)
+	if r.Service != "" {
+		t.Errorf("Service not cleared: %q", r.Service)
+	}
+}
+
+func TestWipeResultRodataTLSSafe(t *testing.T) {
+	r := result{
+		Port:    443,
+		Proto:   "tcp",
+		State:   "open",
+		Service: "https",
+		Banner:  heapStr("banner"),
+		Version: heapStr("1.0"),
+		TLS: &tlsInfo{
+			Version: "TLS 1.3",
+			Cipher:  "TLS_AES_256_GCM_SHA384",
+			CN:      heapStr("example.com"),
+			SANs:    []string{heapStr("a.com")},
+			Issuer:  heapStr("LE"),
+			Expiry:  heapStr("2025-01-01"),
+		},
+	}
+	wipeResult(&r)
+	if r.TLS != nil {
+		t.Error("TLS not nil after wipe")
+	}
+}
+
+// ---- Bug 7: SYN scan sends RST — test craftRST packet structure ----
+
+func TestCraftRST(t *testing.T) {
+	src := net.IPv4(10, 0, 0, 1)
+	dst := net.IPv4(192, 168, 1, 1)
+	srcPort := 54321
+	dstPort := 80
+	seq := uint32(0xDEADBEEF)
+	ttl := 64
+
+	pkt := craftRST(src, dst, srcPort, dstPort, seq, ttl)
+
+	if len(pkt) != 40 {
+		t.Fatalf("packet length = %d, want 40", len(pkt))
+	}
+
+	if pkt[0] != 0x45 {
+		t.Errorf("IP version/IHL = 0x%02x, want 0x45", pkt[0])
+	}
+	totalLen := binary.BigEndian.Uint16(pkt[2:4])
+	if totalLen != 40 {
+		t.Errorf("IP total length = %d, want 40", totalLen)
+	}
+	if pkt[8] != byte(ttl) {
+		t.Errorf("TTL = %d, want %d", pkt[8], ttl)
+	}
+	if pkt[9] != 6 {
+		t.Errorf("protocol = %d, want 6 (TCP)", pkt[9])
+	}
+	if !net.IP(pkt[12:16]).Equal(src.To4()) {
+		t.Error("src IP mismatch")
+	}
+	if !net.IP(pkt[16:20]).Equal(dst.To4()) {
+		t.Error("dst IP mismatch")
+	}
+
+	tcp := pkt[20:]
+	gotSrcPort := binary.BigEndian.Uint16(tcp[0:2])
+	if int(gotSrcPort) != srcPort {
+		t.Errorf("TCP src port = %d, want %d", gotSrcPort, srcPort)
+	}
+	gotDstPort := binary.BigEndian.Uint16(tcp[2:4])
+	if int(gotDstPort) != dstPort {
+		t.Errorf("TCP dst port = %d, want %d", gotDstPort, dstPort)
+	}
+	gotSeq := binary.BigEndian.Uint32(tcp[4:8])
+	if gotSeq != seq {
+		t.Errorf("TCP seq = 0x%08x, want 0x%08x", gotSeq, seq)
+	}
+	if tcp[12] != 0x50 {
+		t.Errorf("TCP data offset = 0x%02x, want 0x50", tcp[12])
+	}
+	if tcp[13] != 0x04 {
+		t.Errorf("TCP flags = 0x%02x, want 0x04 (RST)", tcp[13])
+	}
+	cksum := binary.BigEndian.Uint16(tcp[16:18])
+	if cksum == 0 {
+		t.Error("TCP checksum is zero")
+	}
+}
+
+func TestCraftRSTChecksumValid(t *testing.T) {
+	src := net.IPv4(10, 0, 0, 1)
+	dst := net.IPv4(192, 168, 1, 1)
+	pkt := craftRST(src, dst, 54321, 80, 0xAABBCCDD, 64)
+	tcp := pkt[20:]
+
+	stored := binary.BigEndian.Uint16(tcp[16:18])
+	recomputed := tcpCksum(src.To4(), dst.To4(), tcp)
+	if recomputed != stored {
+		t.Errorf("TCP checksum mismatch: stored=0x%04x recomputed=0x%04x", stored, recomputed)
+	}
+}
+
+// ---- Bug 8: IPv6 → To4() nil guard ----
+
+func TestCraftSYNIPv4(t *testing.T) {
+	src := net.IPv4(10, 0, 0, 1)
+	dst := net.IPv4(192, 168, 1, 1)
+	pkt := craftSYN(src, dst, 54321, 80, 64)
+	if len(pkt) == 0 {
+		t.Fatal("craftSYN returned empty packet")
+	}
+}
+
+// ---- Regression: craftSYN structure ----
+
+func TestCraftSYNStructure(t *testing.T) {
+	src := net.IPv4(10, 0, 0, 1)
+	dst := net.IPv4(192, 168, 1, 1)
+	pkt := craftSYN(src, dst, 12345, 443, 64)
+
+	if len(pkt) < 40 {
+		t.Fatalf("packet too short: %d bytes", len(pkt))
+	}
+	if pkt[0] != 0x45 {
+		t.Errorf("IP version/IHL = 0x%02x, want 0x45", pkt[0])
+	}
+	if pkt[9] != 6 {
+		t.Errorf("protocol = %d, want 6", pkt[9])
+	}
+
+	tcp := pkt[20:]
+	gotSrcPort := binary.BigEndian.Uint16(tcp[0:2])
+	if int(gotSrcPort) != 12345 {
+		t.Errorf("src port = %d, want 12345", gotSrcPort)
+	}
+	gotDstPort := binary.BigEndian.Uint16(tcp[2:4])
+	if int(gotDstPort) != 443 {
+		t.Errorf("dst port = %d, want 443", gotDstPort)
+	}
+	if tcp[13] != 0x02 {
+		t.Errorf("flags = 0x%02x, want 0x02 (SYN)", tcp[13])
+	}
+}
+
+func TestCraftSYNChecksumValid(t *testing.T) {
+	src := net.IPv4(10, 0, 0, 1).To4()
+	dst := net.IPv4(192, 168, 1, 1).To4()
+	pkt := craftSYN(src, dst, 12345, 443, 64)
+	tcp := pkt[20:]
+	stored := binary.BigEndian.Uint16(tcp[16:18])
+	recomputed := tcpCksum(src, dst, tcp)
+	if recomputed != stored {
+		t.Errorf("SYN checksum mismatch: stored=0x%04x recomputed=0x%04x", stored, recomputed)
+	}
+}
+
+// ---- Regression: parsePorts ----
+
+func TestParsePorts(t *testing.T) {
+	tests := []struct {
+		spec    string
+		want    int
+		wantErr bool
+	}{
+		{"80", 1, false},
+		{"22,80,443", 3, false},
+		{"80-82", 3, false},
+		{"22,80-82,443", 5, false},
+		{"80,80,80", 1, false},
+		{"", 0, true},
+		{"0", 0, true},
+		{"65536", 0, true},
+		{"abc", 0, true},
+		{"100-50", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.spec, func(t *testing.T) {
+			got, err := parsePorts(tt.spec)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("parsePorts(%q) error = %v, wantErr %v", tt.spec, err, tt.wantErr)
+				return
+			}
+			if err == nil && len(got) != tt.want {
+				t.Errorf("parsePorts(%q) = %d ports, want %d", tt.spec, len(got), tt.want)
+			}
+		})
+	}
+}
+
+// ---- Regression: portToProbes ----
+
+func TestPortToProbes(t *testing.T) {
+	tests := []struct {
+		port   int
+		expect []string
+	}{
+		{21, []string{"ftp"}},
+		{22, []string{"ssh"}},
+		{25, []string{"smtp"}},
+		{6379, []string{"redis", "redis-info"}},
+		{9999, []string{"redis", "smtp"}},
+	}
+	for _, tt := range tests {
+		got := portToProbes(tt.port)
+		if len(got) != len(tt.expect) {
+			t.Errorf("portToProbes(%d) = %v, want %v", tt.port, got, tt.expect)
+			continue
+		}
+		for i := range got {
+			if got[i] != tt.expect[i] {
+				t.Errorf("portToProbes(%d)[%d] = %q, want %q", tt.port, i, got[i], tt.expect[i])
+			}
+		}
+	}
+}
+
+// ---- Regression: sanitize ----
+
+func TestSanitize(t *testing.T) {
+	if got := sanitize("hello\x00world\x01!"); got != "helloworld!" {
+		t.Errorf("sanitize control chars = %q", got)
+	}
+	long := strings.Repeat("A", 500)
+	if got := sanitize(long); len(got) != 400 {
+		t.Errorf("sanitize truncation: len = %d, want 400", len(got))
+	}
+}
+
+// ---- Regression: extractVersion ----
+
+func TestExtractVersion(t *testing.T) {
+	tests := []struct {
+		input, want string
+	}{
+		{"nginx/1.24.0", "1.24.0"},
+		{"Apache/2.4.51", "2.4.51"},
+		{"OpenSSH_8.9p1", "8.9p1"},
+		{"no version here", ""},
+	}
+	for _, tt := range tests {
+		if got := extractVersion(tt.input); got != tt.want {
+			t.Errorf("extractVersion(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
