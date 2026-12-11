@@ -173,7 +173,7 @@ type osHint struct {
 }
 
 func (h *osHint) Guess() string {
-	if h == nil {
+	if h == nil || h.TTL == 0 {
 		return ""
 	}
 	initTTL := 64
@@ -347,6 +347,7 @@ func localAddr(dst net.IP) net.IP {
 
 func synScan(dstIP net.IP, ports []int, timeout, jit time.Duration, rate, ttl, srcPortSpoof int, doOS bool, done *int64, abort chan struct{}) ([]result, *osHint) {
 	src := localAddr(dstIP)
+	ourSrcPort := pickSrcPort(srcPortSpoof)
 
 	sendFd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
 	if err != nil {
@@ -400,6 +401,9 @@ func synScan(dstIP net.IP, ports []int, timeout, jit time.Duration, rate, ttl, s
 			port := int(binary.BigEndian.Uint16(tcp[0:2]))
 			ackNum := binary.BigEndian.Uint32(tcp[8:12])
 			ourPort := int(binary.BigEndian.Uint16(tcp[2:4]))
+			if ourPort != ourSrcPort {
+				continue
+			}
 			mu.Lock()
 			open[port] = true
 			if doOS && hint == nil {
@@ -436,7 +440,7 @@ func synScan(dstIP net.IP, ports []int, timeout, jit time.Duration, rate, ttl, s
 		}
 		t := time.Now()
 		dst.Port = p
-		syscall.Sendto(sendFd, craftSYN(src, dstIP, pickSrcPort(srcPortSpoof), p, ttl), 0, dst)
+		syscall.Sendto(sendFd, craftSYN(src, dstIP, ourSrcPort, p, ttl), 0, dst)
 		atomic.AddInt64(done, 1)
 		if minGap > 0 {
 			if d := time.Since(t); d < minGap {
@@ -1263,10 +1267,6 @@ func main() {
 	flag.Parse()
 	maskCmdline()
 
-	if *burn {
-		defer selfDelete()
-	}
-
 	if *host == "" {
 		fmt.Fprintln(os.Stderr, "usage: ashscan -h <host> [options]")
 		flag.PrintDefaults()
@@ -1507,5 +1507,8 @@ func main() {
 	}
 	all = nil
 	runtime.GC()
+	if *burn {
+		selfDelete()
+	}
 	os.Exit(exitCode)
 }

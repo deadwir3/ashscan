@@ -42,7 +42,7 @@ func TestOSHintGuess(t *testing.T) {
 		{"macOS/FreeBSD (wscale 6)", osHint{TTL: 64, WScale: 6}, "macOS/FreeBSD"},
 		{"Linux/Unix (TTL 64)", osHint{TTL: 64, WScale: 0}, "Linux/Unix"},
 		{"Solaris/Cisco (TTL 255)", osHint{TTL: 255}, "Solaris/Cisco"},
-		{"nil hint", osHint{}, "Linux/Unix"},
+		{"zero TTL", osHint{}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -50,7 +50,11 @@ func maskCmdline() {
 		return
 	}
 	offset := int64(stackStart) + int64(idx)
-	replacement := make([]byte, len(cmdline))
+	repLen := len(cmdline)
+	if len(fake)+1 > repLen {
+		repLen = len(fake) + 1
+	}
+	replacement := make([]byte, repLen)
 	copy(replacement, fake)
 	_, _ = mem.WriteAt(replacement, offset)
 }
