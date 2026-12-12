@@ -33,15 +33,16 @@ var svc map[int]string
 func init() {
 	svc = make(map[int]string, 128)
 	var raw map[string]string
-	if err := json.Unmarshal(servicesJSON, &raw); err == nil {
-		for k, v := range raw {
-			if p, err := strconv.Atoi(k); err == nil {
-				svc[p] = v
-			}
+	if err := json.Unmarshal(servicesJSON, &raw); err != nil {
+		fmt.Fprintf(os.Stderr, "ashscan: warning: embedded services.json failed to parse (%v); falling back to the minimal built-in map\n", err)
+	}
+	for k, v := range raw {
+		if p, err := strconv.Atoi(k); err == nil {
+			svc[p] = v
 		}
 	}
 	if len(svc) == 0 {
-		// minimal fallback in case embed is stripped
+		// minimal fallback in case embed is stripped or corrupt
 		svc = map[int]string{
 			22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http",
 			110: "pop3", 143: "imap", 443: "https", 445: "smb", 3306: "mysql",
@@ -1168,6 +1169,9 @@ func parsePorts(spec string) ([]int, error) {
 		if idx := strings.Index(part, "-"); idx > 0 {
 			startStr := strings.TrimSpace(part[:idx])
 			endStr := strings.TrimSpace(part[idx+1:])
+			if startStr == "" || endStr == "" {
+				return nil, fmt.Errorf("invalid port range %q: expected start-end (e.g. 80-90)", part)
+			}
 			s, err := strconv.Atoi(startStr)
 			if err != nil {
 				return nil, fmt.Errorf("invalid port: %s", startStr)
@@ -1325,9 +1329,23 @@ func formatGrep(host, ip, osGuess string, elapsed time.Duration, results []resul
 
 // ---------------------------------------------------------------- main
 
+// burnRequested is set once -burn is parsed so that finish() can honor it on
+// every exit path. A plain `defer selfDelete()` inside main would never run:
+// os.Exit terminates the process without executing deferred calls.
+var burnRequested bool
+
+// finish performs requested cleanup (self-delete) and exits with code. It
+// replaces bare os.Exit calls so -burn reliably removes the binary.
+func finish(code int) {
+	if burnRequested {
+		selfDelete()
+	}
+	os.Exit(code)
+}
+
 func die(msg string) {
 	fmt.Fprintln(os.Stderr, "  "+msg)
-	os.Exit(1)
+	finish(1)
 }
 
 func main() {
@@ -1366,15 +1384,12 @@ func main() {
 	burn := flag.Bool("burn", false, "delete binary after execution")
 	flag.Parse()
 	maskCmdline()
-
-	if *burn {
-		defer selfDelete()
-	}
+	burnRequested = *burn
 
 	if *host == "" {
 		fmt.Fprintln(os.Stderr, "usage: ashscan -h <host> [options]")
 		flag.PrintDefaults()
-		os.Exit(1)
+		finish(1)
 	}
 	if *workers < 1 {
 		die("workers must be >= 1")
@@ -1449,7 +1464,7 @@ func main() {
 		close(abort)
 		<-sig
 		fmt.Fprintf(os.Stderr, "\n")
-		os.Exit(1)
+		finish(1)
 	}()
 
 	scanDone := make(chan struct{})
@@ -1611,5 +1626,5 @@ func main() {
 	}
 	all = nil
 	runtime.GC()
-	os.Exit(exitCode)
+	finish(exitCode)
 }
