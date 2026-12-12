@@ -632,10 +632,14 @@ func TestBurnDeletesBinary(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping build+burn integration test in -short mode")
 	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found in PATH; skipping build+burn integration test")
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "ashscan")
 
-	build := exec.Command("go", "build", "-o", bin, ".")
+	build := exec.Command(goBin, "build", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
 	}
