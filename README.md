@@ -33,8 +33,14 @@ $ cat /proc/1337/cmdline
 
 Download a binary from [releases](https://github.com/deadwir3/ashscan/releases), or build from source:
 
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ashscan .
 ```
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .
+
+From the toolkit root you can also use:
+
+```bash
+./build.sh portscan
 ```
 
 Produces a ~6 MB static binary. Runs on Linux (amd64, arm64) and macOS. Process concealment is Linux-only; everything else works on both.
@@ -44,39 +50,39 @@ Produces a ~6 MB static binary. Runs on Linux (amd64, arm64) and macOS. Process 
 ## Operation
 
 **TCP — SYN** (half-open, needs root, IPv4):
-```
+```bash
 ashscan -h TARGET -syn -top 100
 ```
 Crafts raw IP/TCP packets. Sends SYN, captures SYN-ACK on a separate raw socket, immediately sends RST to tear down the half-open state. Never completes a handshake.
 
 **TCP — connect** (unprivileged, any OS):
-```
+```bash
 ashscan -h TARGET -top 100
 ```
 Standard `connect()`. Falls back automatically when SYN mode fails.
 
 **UDP** with protocol-specific payloads (DNS, NTP, SNMP, NetBIOS, SSDP, IKE):
-```
+```bash
 ashscan -h TARGET -sU
 ```
 
 **Service identification** — passive banner read + 12 active probes (SSH, FTP, SMTP, MySQL, PostgreSQL, Redis, MongoDB, POP3, IMAP, HTTP):
-```
+```bash
 ashscan -h TARGET -syn -sV -top 100
 ```
 
 **TLS inspection** — version, cipher suite, subject CN, SANs, issuer, expiry:
-```
+```bash
 ashscan -h TARGET -syn -sV -tls -top 100
 ```
 
 **OS inference** from SYN-ACK characteristics (TTL, window, MSS, wscale, SACK):
-```
+```bash
 ashscan -h TARGET -syn -O -top 100
 ```
 
 **Structured output** for automation:
-```
+```bash
 ashscan -h TARGET -syn -sV -json    # unified JSON
 ashscan -h TARGET -syn -sV -csv     # CSV
 ashscan -h TARGET -syn -sV -grep    # greppable, one line per host
@@ -97,7 +103,7 @@ Exit code `1` when open ports found, `0` when clean.
 ```
 
 Combine as needed:
-```
+```bash
 ashscan -h TARGET -syn -sV -rate 100 -jitter 200ms -sport 53 -ttl 128 -burn
 ```
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -42,7 +43,7 @@ func TestOSHintGuess(t *testing.T) {
 		{"macOS/FreeBSD (wscale 6)", osHint{TTL: 64, WScale: 6}, "macOS/FreeBSD"},
 		{"Linux/Unix (TTL 64)", osHint{TTL: 64, WScale: 0}, "Linux/Unix"},
 		{"Solaris/Cisco (TTL 255)", osHint{TTL: 255}, "Solaris/Cisco"},
-		{"zero TTL", osHint{}, ""},
+		{"empty hint (TTL 0)", osHint{}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -446,5 +447,102 @@ func TestExtractVersion(t *testing.T) {
 		if got := extractVersion(tt.input); got != tt.want {
 			t.Errorf("extractVersion(%q) = %q, want %q", tt.input, got, tt.want)
 		}
+	}
+}
+
+// ---- Service map loaded from embedded JSON ----
+
+func TestServiceMapLoaded(t *testing.T) {
+	if len(svc) == 0 {
+		t.Fatal("svc map is empty; embed did not load")
+	}
+	if svc[22] != "ssh" {
+		t.Errorf("svc[22] = %q, want ssh", svc[22])
+	}
+	if svc[443] != "https" {
+		t.Errorf("svc[443] = %q, want https", svc[443])
+	}
+	if svc[27017] != "mongo" {
+		t.Errorf("svc[27017] = %q, want mongo", svc[27017])
+	}
+}
+
+// ---- parsePorts edge cases ----
+
+func TestParsePortsSpacesAndRanges(t *testing.T) {
+	got, err := parsePorts(" 22 , 80 - 82 , 443 ")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []int{22, 80, 81, 82, 443}
+	if len(got) != len(want) {
+		t.Fatalf("got %d ports, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %d, want %d", i, got[i], want[i])
+		}
+	}
+}
+
+func TestParsePortsSinglePortRange(t *testing.T) {
+	got, err := parsePorts("80-80")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 1 || got[0] != 80 {
+		t.Errorf("got %v, want [80]", got)
+	}
+}
+
+// ---- resultToFinding ----
+
+func TestResultToFindingRiskyPort(t *testing.T) {
+	r := result{Port: 445, Proto: "tcp", State: "open", Service: "smb"}
+	f := resultToFinding(r, "10.0.0.1")
+	if f.Severity != "medium" {
+		t.Errorf("severity = %q, want medium", f.Severity)
+	}
+	if !strings.Contains(f.Title, "445") {
+		t.Errorf("title missing port: %q", f.Title)
+	}
+	if !strings.Contains(f.Remediation, "firewall") {
+		t.Errorf("remediation missing guidance: %q", f.Remediation)
+	}
+}
+
+func TestResultToFindingInfoPort(t *testing.T) {
+	r := result{Port: 80, Proto: "tcp", State: "open", Service: "http"}
+	f := resultToFinding(r, "10.0.0.1")
+	if f.Severity != "info" {
+		t.Errorf("severity = %q, want info", f.Severity)
+	}
+	if f.Remediation != "" {
+		t.Errorf("info port should have empty remediation, got %q", f.Remediation)
+	}
+}
+
+// ---- TLS helpers ----
+
+func TestTLSVersionName(t *testing.T) {
+	if got := tlsVersionName(tls.VersionTLS13); got != "TLS 1.3" {
+		t.Errorf("tlsVersionName(TLS13) = %q", got)
+	}
+	if got := tlsVersionName(tls.VersionTLS10); got != "TLS 1.0" {
+		t.Errorf("tlsVersionName(TLS10) = %q", got)
+	}
+	if got := tlsVersionName(0x0000); got != "0x0000" {
+		t.Errorf("tlsVersionName(unknown) = %q", got)
+	}
+}
+
+// ---- sanitize Unicode ----
+
+func TestSanitizeUnicode(t *testing.T) {
+	if got := sanitize("ok\t\n\rclean"); got != "okclean" {
+		t.Errorf("sanitize whitespace = %q", got)
+	}
+	if got := sanitize("привет"); got != "" {
+		t.Errorf("non-ASCII should be stripped, got %q", got)
 	}
 }

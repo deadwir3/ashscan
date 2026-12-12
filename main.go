@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/tls"
+	_ "embed"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -24,38 +25,29 @@ import (
 
 // ---------------------------------------------------------------- service map
 
-var svc = map[int]string{
-	7: "echo", 9: "discard", 13: "daytime", 21: "ftp", 22: "ssh", 23: "telnet",
-	25: "smtp", 26: "smtp-alt", 37: "time", 53: "dns", 67: "dhcp", 68: "dhcp",
-	69: "tftp", 79: "finger", 80: "http", 81: "http", 88: "kerberos",
-	106: "poppassd", 110: "pop3", 111: "rpc", 113: "ident", 119: "nntp",
-	123: "ntp", 135: "msrpc", 137: "netbios-ns", 138: "netbios-dgm", 139: "netbios",
-	143: "imap", 144: "news", 161: "snmp", 162: "snmp-trap", 179: "bgp",
-	199: "smux", 389: "ldap", 427: "svrloc", 443: "https", 444: "snpp",
-	445: "smb", 465: "smtps", 500: "isakmp", 513: "rlogin", 514: "syslog",
-	515: "lpd", 520: "rip", 543: "klogin", 544: "kshell", 548: "afp",
-	554: "rtsp", 587: "submission", 631: "ipp", 646: "ldp", 873: "rsync",
-	990: "ftps", 993: "imaps", 995: "pop3s",
-	1025: "nfs-or-iis", 1026: "lsa", 1027: "iis", 1028: "lsa", 1029: "ms-lsa",
-	1110: "nfsd", 1433: "mssql", 1434: "mssql-m", 1521: "oracle",
-	1720: "h323q931", 1723: "pptp", 1755: "wms", 1900: "upnp",
-	2000: "cisco-sccp", 2001: "dc", 2049: "nfs", 2121: "ccproxy",
-	2222: "ssh-alt", 2717: "pn-requester",
-	3000: "ppp", 3128: "squid", 3306: "mysql", 3389: "rdp", 3986: "mapper",
-	4500: "nat-t", 4899: "radmin",
-	5000: "upnp", 5009: "airport", 5051: "ita-agent", 5060: "sip",
-	5101: "talarian", 5190: "aim", 5353: "mdns", 5357: "wsdapi",
-	5432: "postgres", 5631: "pcany", 5666: "nrpe",
-	5800: "vnc-http", 5900: "vnc",
-	6000: "x11", 6001: "x11:1", 6379: "redis", 6646: "unknown",
-	7070: "realserver",
-	8000: "http-alt", 8008: "http-alt", 8009: "ajp", 8080: "http-proxy",
-	8081: "http-alt", 8443: "https-alt", 8888: "http-alt",
-	9090: "zeus", 9100: "jetdirect", 9200: "elastic", 9999: "abyss",
-	10000: "webmin", 11211: "memcached",
-	27017: "mongo",
-	32768: "filenet", 49152: "unknown", 49153: "unknown", 49154: "unknown",
-	49155: "unknown", 49156: "unknown", 49157: "unknown",
+//go:embed services.json
+var servicesJSON []byte
+
+var svc map[int]string
+
+func init() {
+	svc = make(map[int]string, 128)
+	var raw map[string]string
+	if err := json.Unmarshal(servicesJSON, &raw); err == nil {
+		for k, v := range raw {
+			if p, err := strconv.Atoi(k); err == nil {
+				svc[p] = v
+			}
+		}
+	}
+	if len(svc) == 0 {
+		// minimal fallback in case embed is stripped
+		svc = map[int]string{
+			22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http",
+			110: "pop3", 143: "imap", 443: "https", 445: "smb", 3306: "mysql",
+			3389: "rdp", 5432: "postgres", 6379: "redis", 8080: "http-proxy",
+		}
+	}
 }
 
 // ---------------------------------------------------------------- top ports (nmap frequency order)
@@ -1079,13 +1071,15 @@ func parsePorts(spec string) ([]int, error) {
 			continue
 		}
 		if idx := strings.Index(part, "-"); idx > 0 {
-			s, err := strconv.Atoi(part[:idx])
+			startStr := strings.TrimSpace(part[:idx])
+			endStr := strings.TrimSpace(part[idx+1:])
+			s, err := strconv.Atoi(startStr)
 			if err != nil {
-				return nil, fmt.Errorf("invalid port: %s", part[:idx])
+				return nil, fmt.Errorf("invalid port: %s", startStr)
 			}
-			e, err := strconv.Atoi(part[idx+1:])
+			e, err := strconv.Atoi(endStr)
 			if err != nil {
-				return nil, fmt.Errorf("invalid port: %s", part[idx+1:])
+				return nil, fmt.Errorf("invalid port: %s", endStr)
 			}
 			if s > e || s < 1 || e > 65535 {
 				return nil, fmt.Errorf("invalid range: %s", part)
@@ -1266,6 +1260,10 @@ func main() {
 	burn := flag.Bool("burn", false, "delete binary after execution")
 	flag.Parse()
 	maskCmdline()
+
+	if *burn {
+		defer selfDelete()
+	}
 
 	if *host == "" {
 		fmt.Fprintln(os.Stderr, "usage: ashscan -h <host> [options]")
@@ -1507,8 +1505,5 @@ func main() {
 	}
 	all = nil
 	runtime.GC()
-	if *burn {
-		selfDelete()
-	}
 	os.Exit(exitCode)
 }
