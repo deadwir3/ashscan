@@ -546,3 +546,61 @@ func TestSanitizeUnicode(t *testing.T) {
 		t.Errorf("non-ASCII should be stripped, got %q", got)
 	}
 }
+
+// ---- SNI name selection ----
+
+func TestSNIName(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"vitorize.com.br", "vitorize.com.br"},
+		{"", ""},
+		{"172.67.141.221", ""},
+		{"2606:4700:3033::6815:5977", ""},
+		{"app.nexusphone.com.br", "app.nexusphone.com.br"},
+	}
+	for _, tt := range tests {
+		if got := sniName(tt.in); got != tt.want {
+			t.Errorf("sniName(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// ---- HTTP Server header extraction ----
+
+func TestServerHeader(t *testing.T) {
+	resp := "HTTP/1.1 200 OK\r\nDate: now\r\nServer: cloudflare\r\nContent-Type: text/html\r\n"
+	if got := serverHeader(resp); got != "cloudflare" {
+		t.Errorf("serverHeader = %q, want cloudflare", got)
+	}
+	if got := serverHeader("HTTP/1.1 200 OK\r\nDate: now\r\n"); got != "" {
+		t.Errorf("serverHeader without Server = %q, want empty", got)
+	}
+	if got := serverHeader("server: nginx/1.25.4\n"); got != "nginx/1.25.4" {
+		t.Errorf("lowercase server header = %q", got)
+	}
+}
+
+func TestHTTPExtractServerHeader(t *testing.T) {
+	resp := []byte("HTTP/1.1 200 OK\r\nServer: cloudflare\r\n\r\n")
+	s, v := protoProbes["http"].extract(resp)
+	if s != "http" {
+		t.Errorf("service = %q, want http", s)
+	}
+	if v != "cloudflare" {
+		t.Errorf("version = %q, want cloudflare", v)
+	}
+}
+
+// ---- truncate ----
+
+func TestTruncate(t *testing.T) {
+	if got := truncate("short", 10); got != "short" {
+		t.Errorf("truncate short = %q", got)
+	}
+	got := truncate("0123456789abcdef", 8)
+	if len([]rune(got)) != 8 {
+		t.Errorf("truncate length = %d, want 8 (%q)", len([]rune(got)), got)
+	}
+	if got := truncate("abcdef", 1); got != "a" {
+		t.Errorf("truncate n=1 = %q", got)
+	}
+}

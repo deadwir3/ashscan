@@ -461,12 +461,15 @@ drain:
 
 // ---------------------------------------------------------------- TLS grabber
 
-func grabTLS(ip string, port int, timeout time.Duration) *tlsInfo {
+func grabTLS(ip string, port int, serverName string, timeout time.Duration) *tlsInfo {
 	conn, err := tls.DialWithDialer(
 		&net.Dialer{Timeout: timeout},
 		"tcp",
 		net.JoinHostPort(ip, fmt.Sprint(port)),
-		&tls.Config{InsecureSkipVerify: true},
+		&tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         sniName(serverName),
+		},
 	)
 	if err != nil {
 		return nil
@@ -486,6 +489,19 @@ func grabTLS(ip string, port int, timeout time.Duration) *tlsInfo {
 		info.Expiry = cert.NotAfter.Format("2006-01-02")
 	}
 	return info
+}
+
+// sniName returns the value to use as the TLS SNI ServerName. Many hosts
+// (Cloudflare, most vhosts) require SNI, so when the caller passed a hostname
+// we forward it; when it is an IP literal we return "" so Go omits SNI.
+func sniName(host string) string {
+	if host == "" {
+		return ""
+	}
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
 }
 
 func tlsVersionName(v uint16) string {
@@ -661,6 +677,9 @@ var protoProbes = map[string]protoProbe{
 					return "http", srv[1] + " " + extractVersion(s[idx:])
 				}
 			}
+			if srv := serverHeader(s); srv != "" {
+				return "http", srv
+			}
 			return "http", ""
 		},
 	},
@@ -703,6 +722,24 @@ func extractVersion(s string) string {
 	return v
 }
 
+// serverHeader returns the value of the HTTP "Server:" response header, if
+// present. Used so CDNs and unknown servers (e.g. "cloudflare") still surface
+// a version string.
+func serverHeader(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimRight(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "server:") {
+			continue
+		}
+		v := strings.TrimSpace(trimmed[7:])
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func extractBetween(s, start, end string) string {
 	i := strings.Index(s, start)
 	if i < 0 {
@@ -721,7 +758,65 @@ func extractBetween(s, start, end string) string {
 
 // ---------------------------------------------------------------- service detection
 
-func probePort(conn net.Conn, port int, ip string, active bool) (svc, version, banner string) {
+// probePort dispatches to a TLS-wrapped probe for TLS ports (443, 465, 993,
+// ...) and to the plain-text probe otherwise. Speaking TLS first is required
+// for HTTPS/IMAPS/... servers, which never emit a cleartext greeting.
+func probePort(conn net.Conn, port int, ip, serverName string, active bool) (svc, version, banner string) {
+	if !isTLSPort(port) {
+		return probePortRaw(conn, port, ip, active)
+	}
+
+	tconn := tls.Client(conn, &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         sniName(serverName),
+	})
+	tconn.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tconn.Handshake(); err != nil {
+		return "", "", ""
+	}
+
+	buf := make([]byte, 1024)
+
+	// Some TLS services (IMAPS/POP3S/SMTPS/FTPS) send a greeting immediately.
+	tconn.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+	if n, _ := tconn.Read(buf); n > 0 {
+		banner = sanitize(string(buf[:n]))
+		for _, name := range []string{"ftp", "smtp", "pop3", "imap", "http"} {
+			s, v := protoProbes[name].extract(buf[:n])
+			if s != "" {
+				return s, v, banner
+			}
+		}
+	}
+
+	if !active {
+		return "", "", banner
+	}
+
+	host := serverName
+	if host == "" {
+		host = ip
+	}
+	tconn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+	tconn.Write([]byte("HEAD / HTTP/1.0\r\nHost: " + host + "\r\n\r\n"))
+	tconn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+	if n, _ := tconn.Read(buf); n > 0 {
+		b := sanitize(string(buf[:n]))
+		if banner == "" {
+			banner = b
+		}
+		s, v := protoProbes["http"].extract(buf[:n])
+		if s != "" {
+			return "https", v, banner
+		}
+		if strings.Contains(strings.ToLower(b), "http/") {
+			return "https", "", banner
+		}
+	}
+	return "", "", banner
+}
+
+func probePortRaw(conn net.Conn, port int, ip string, active bool) (svc, version, banner string) {
 	conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
 	buf := make([]byte, 1024)
 	n, _ := conn.Read(buf)
@@ -808,7 +903,7 @@ func portToProbes(port int) []string {
 	}
 }
 
-func probeServices(ip string, results []result, timeout time.Duration, grabTLSF bool, quiet bool) {
+func probeServices(ip, serverName string, results []result, timeout time.Duration, grabTLSF bool, quiet bool) {
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "  probing %d open ports for services...\n", len(results))
 	}
@@ -824,7 +919,7 @@ func probeServices(ip string, results []result, timeout time.Duration, grabTLSF 
 			if err != nil {
 				return
 			}
-			s, v, b := probePort(conn, results[idx].Port, ip, true)
+			s, v, b := probePort(conn, results[idx].Port, ip, serverName, true)
 			conn.Close()
 			if s != "" {
 				results[idx].Service = s
@@ -837,7 +932,7 @@ func probeServices(ip string, results []result, timeout time.Duration, grabTLSF 
 			}
 
 			if grabTLSF && isTLSPort(results[idx].Port) {
-				results[idx].TLS = grabTLS(ip, results[idx].Port, timeout)
+				results[idx].TLS = grabTLS(ip, results[idx].Port, serverName, timeout)
 			}
 		}(i)
 	}
@@ -868,7 +963,7 @@ func sanitize(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func connectScan(ip string, ports []int, timeout, jit time.Duration, rate, workers, maxConn int, probeMode int, grabTLSF bool, done *int64, abort chan struct{}) []result {
+func connectScan(ip, serverName string, ports []int, timeout, jit time.Duration, rate, workers, maxConn int, probeMode int, grabTLSF bool, done *int64, abort chan struct{}) []result {
 	if maxConn <= 0 {
 		maxConn = workers
 	}
@@ -892,7 +987,7 @@ func connectScan(ip string, ports []int, timeout, jit time.Duration, rate, worke
 				}
 				r := result{Port: p, Proto: "tcp", State: "open"}
 				if probeMode > 0 {
-					s, v, b := probePort(conn, p, ip, probeMode == 2)
+					s, v, b := probePort(conn, p, ip, serverName, probeMode == 2)
 					if s != "" {
 						r.Service = s
 					}
@@ -913,7 +1008,7 @@ func connectScan(ip string, ports []int, timeout, jit time.Duration, rate, worke
 				}
 
 				if grabTLSF && isTLSPort(p) {
-					r.TLS = grabTLS(ip, p, timeout)
+					r.TLS = grabTLS(ip, p, serverName, timeout)
 				}
 
 				mu.Lock()
@@ -1199,6 +1294,17 @@ func formatCSV(host, ip string, results []result) {
 	}
 }
 
+// truncate shortens s to at most n runes, appending an ellipsis when cut.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return s[:n]
+	}
+	return s[:n-1] + "…"
+}
+
 func formatGrep(host, ip, osGuess string, elapsed time.Duration, results []result) {
 	fmt.Printf("# scan %s\n", time.Now().Format("2006-01-02 15:04"))
 	var parts []string
@@ -1397,15 +1503,15 @@ func main() {
 			fmt.Fprintln(os.Stderr, "  SYN failed, falling back to connect")
 			mode = "connect"
 			done = 0
-			tcpRes = connectScan(target, tcpPorts, to, *jitMax, *rateF, *workers, *maxConn, probeMode, *tlsF, &done, abort)
+			tcpRes = connectScan(target, *host, tcpPorts, to, *jitMax, *rateF, *workers, *maxConn, probeMode, *tlsF, &done, abort)
 		} else if (probeMode > 0 || *tlsF) && len(tcpRes) > 0 {
-			probeServices(target, tcpRes, to, *tlsF, quiet)
+			probeServices(target, *host, tcpRes, to, *tlsF, quiet)
 		}
 		if hint != nil {
 			osG = hint.Guess()
 		}
 	} else {
-		tcpRes = connectScan(target, tcpPorts, to, *jitMax, *rateF, *workers, *maxConn, probeMode, *tlsF, &done, abort)
+		tcpRes = connectScan(target, *host, tcpPorts, to, *jitMax, *rateF, *workers, *maxConn, probeMode, *tlsF, &done, abort)
 	}
 
 	var udpRes []result
@@ -1487,7 +1593,7 @@ func main() {
 					line += fmt.Sprintf("  [%s %s]", r.TLS.Version, r.TLS.CN)
 				}
 				if r.Banner != "" {
-					line += "  " + r.Banner
+					line += "  " + truncate(r.Banner, 72)
 				}
 				fmt.Println(line)
 			}
