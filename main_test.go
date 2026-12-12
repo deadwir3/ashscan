@@ -4,6 +4,9 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unsafe"
@@ -602,5 +605,52 @@ func TestTruncate(t *testing.T) {
 	}
 	if got := truncate("abcdef", 1); got != "a" {
 		t.Errorf("truncate n=1 = %q", got)
+	}
+}
+
+// ---- parsePorts malformed ranges ----
+
+func TestParsePortsMalformedRange(t *testing.T) {
+	for _, spec := range []string{"80-", "-80", "80-90-100", "-", "a-b"} {
+		if _, err := parsePorts(spec); err == nil {
+			t.Errorf("parsePorts(%q) = nil error, want error", spec)
+		}
+	}
+	// "80-" must produce a range-specific message, not "invalid port: ".
+	_, err := parsePorts("80-")
+	if err == nil || !strings.Contains(err.Error(), "range") {
+		t.Errorf("parsePorts(\"80-\") error = %v, want mention of range", err)
+	}
+}
+
+// ---- -burn must actually remove the binary (regression) ----
+//
+// The previous code registered `defer selfDelete()`, which never ran because
+// os.Exit skips deferred calls. This builds a real binary, runs it with -burn,
+// and asserts the file is gone.
+func TestBurnDeletesBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping build+burn integration test in -short mode")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found in PATH; skipping build+burn integration test")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "ashscan")
+
+	build := exec.Command(goBin, "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Fatalf("binary not built: %v", err)
+	}
+
+	run := exec.Command(bin, "-h", "127.0.0.1", "-p", "1", "-burn", "-t", "200ms")
+	_ = run.Run() // exit code 0/1 both fine; we only care about the file
+
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("binary still present after -burn: stat err = %v", err)
 	}
 }
